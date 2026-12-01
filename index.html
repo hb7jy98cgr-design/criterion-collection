@@ -27,10 +27,18 @@
       <option value="missing">Missing only</option>
       <option value="wishlist">⭐ Wishlist only</option>
     </select>
+    <select id="typeFilter">
+      <option value="all">Films + box sets</option>
+      <option value="film">Films only</option>
+      <option value="box">📦 Box sets only</option>
+    </select>
     <select id="formatFilter">
-      <option value="any">Any</option>
+      <option value="any">Any format</option>
       <option value="4K">Owned on 4K</option>
-      <option value="none">Owned, not on 4K</option>
+      <option value="bd">Owned on Blu-ray</option>
+      <option value="both">Owned on both 4K + Blu-ray</option>
+      <option value="none">Blu-ray only (no 4K)</option>
+      <option value="upgrade">Blu-ray only, 4K exists (upgrade?)</option>
     </select>
     <select id="sortBy">
       <option value="spine">Sort: Spine #</option>

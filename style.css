@@ -109,3 +109,7 @@
   .modal input[type=text],.modal input[type=password]{width:100%;margin-bottom:10px;}
   .status-line{font-size:13px;line-height:1.5;}
   #loading{padding:60px 20px;text-align:center;color:var(--muted);}
+  .k4-toggle.bd.checked{background:#2f6fd6;border-color:#2f6fd6;color:#fff;}
+  .chip.selected.bd{background:#2f6fd6;border-color:#2f6fd6;color:#fff;}
+  .box-tag{position:absolute;bottom:6px;left:6px;background:rgba(0,0,0,.75);color:#ddd;font-size:10px;font-weight:700;padding:2px 6px;border-radius:5px;border:1px solid var(--border);}
+  .box-pill{display:inline-block;font-size:10px;font-weight:700;color:#ddd;border:1px solid var(--border);border-radius:5px;padding:1px 5px;margin-right:6px;}
