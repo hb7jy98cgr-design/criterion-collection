@@ -19,27 +19,51 @@ const clone = o => JSON.parse(JSON.stringify(o));
 
 /* ---------- collection document ---------- */
 
-function emptyColl(){ return {version:2, owned:[], owned4K:[], wishlist:[], notes:{}, manual:[]}; }
+function emptyColl(){ return {version:3, owned:[], ownedBD:[], owned4K:[], wishlist:[], notes:{}, manual:[]}; }
+
+// Formats are explicit: ownedBD (Blu-ray) and owned4K. `owned` is always their union.
+// Files saved by the previous version had no ownedBD: there, an owned title without a 4K tag was a Blu-ray.
 function normalize(d){
+  const hadBD = !!(d && Array.isArray(d.ownedBD));
   const c = Object.assign(emptyColl(), d || {});
-  ["owned","owned4K","wishlist","manual"].forEach(k => { if(!Array.isArray(c[k])) c[k] = []; });
+  ["owned","ownedBD","owned4K","wishlist","manual"].forEach(k => { if(!Array.isArray(c[k])) c[k] = []; });
   if(!c.notes || typeof c.notes !== "object") c.notes = {};
+  if(!hadBD){ const k4 = new Set(c.owned4K); c.ownedBD = c.owned.filter(id => !k4.has(id)); }
+  c.version = 3;
+  return reconcile(c);
+}
+function reconcile(c){
+  const bd = new Set(c.ownedBD), k4 = new Set(c.owned4K);
+  c.owned.forEach(id => { if(!bd.has(id) && !k4.has(id)) bd.add(id); });   // owned, format unknown -> Blu-ray
+  c.ownedBD = [...bd].sort();
+  c.owned = [...new Set([...bd, ...k4])].sort();
   return c;
 }
+
+// owned is derived: a title is owned exactly when it has a format
+function syncOwned(doc){ doc.owned = [...new Set([...doc.ownedBD, ...doc.owned4K])].sort(); return doc; }
 
 // Every edit is a small idempotent operation, so it can be replayed on top of whatever is in the repo
 // (this is what makes two devices editing at once, or a failed/offline save, safe).
 function applyOp(doc, op){
   const setIn = key => { const a = new Set(doc[key]); op.v ? a.add(op.id) : a.delete(op.id); doc[key] = [...a].sort(); };
   switch(op.t){
-    case "owned": setIn("owned"); break;
-    case "k4": setIn("owned4K"); break;
+    case "owned":
+      if(op.v){ if(!doc.owned4K.includes(op.id) && !doc.ownedBD.includes(op.id)){ doc.ownedBD = [...doc.ownedBD, op.id].sort(); } }
+      else { doc.ownedBD = doc.ownedBD.filter(x => x !== op.id); doc.owned4K = doc.owned4K.filter(x => x !== op.id); }
+      syncOwned(doc); break;
+    case "bd": setIn("ownedBD"); syncOwned(doc); break;
+    case "k4": setIn("owned4K"); syncOwned(doc); break;
     case "wish": setIn("wishlist"); break;
     case "note": if(op.v) doc.notes[op.id] = op.v; else delete doc.notes[op.id]; break;
     case "manualAdd": if(!doc.manual.some(m => m.uid === op.rec.uid)) doc.manual.push(op.rec); break;
     case "manualSet": doc.manual = doc.manual.map(m => m.uid === op.uid ? {...m, ...op.patch} : m); break;
     case "manualDel": doc.manual = doc.manual.filter(m => m.uid !== op.uid); break;
-    case "reset4k": doc.owned4K = []; doc.manual = doc.manual.map(m => ({...m, formats: []})); break;
+    case "reset4k": {   // 4K-only titles stay owned, as Blu-ray
+      doc.ownedBD = [...new Set([...doc.ownedBD, ...doc.owned4K])].sort(); doc.owned4K = [];
+      doc.manual = doc.manual.map(m => { const f = (m.formats || []).filter(x => x !== "4K"); return {...m, formats: m.owned && !f.length ? ["BD"] : f}; });
+      syncOwned(doc); break;
+    }
   }
   return doc;
 }
@@ -50,8 +74,9 @@ function serialize(doc){
   const notes = Object.keys(doc.notes).sort();
   const notesTxt = notes.length ? "{\n" + notes.map(k => JSON.stringify(k) + ": " + JSON.stringify(doc.notes[k])).join(",\n") + "\n}" : "{}";
   return "{\n" +
-    '"version": 2,\n' +
+    '"version": 3,\n' +
     '"owned": ' + arr(doc.owned) + ",\n" +
+    '"ownedBD": ' + arr(doc.ownedBD) + ",\n" +
     '"owned4K": ' + arr(doc.owned4K) + ",\n" +
     '"wishlist": ' + arr(doc.wishlist) + ",\n" +
     '"notes": ' + notesTxt + ",\n" +
@@ -81,27 +106,38 @@ function guessRepo(){
 }
 
 function rebuild(){
-  const owned = new Set(COLL.owned), k4 = new Set(COLL.owned4K), wish = new Set(COLL.wishlist);
+  const owned = new Set(COLL.owned), bd = new Set(COLL.ownedBD), k4 = new Set(COLL.owned4K), wish = new Set(COLL.wishlist);
   ROWS = CATALOG.map(c => ({
-    ...c, uid: c.id, isManual: false,
-    owned: owned.has(c.id), has4K: k4.has(c.id), wishlist: wish.has(c.id),
+    ...c, uid: c.id, isManual: false, isBox: c.id.startsWith("boxsets/"),
+    owned: owned.has(c.id), hasBD: bd.has(c.id), has4K: k4.has(c.id), wishlist: wish.has(c.id),
     availableIn4K: !!c.available4K || k4.has(c.id),
     notes: COLL.notes[c.id] || ""
-  })).concat(COLL.manual.map(m => ({
-    ...m, id: m.uid, isManual: true,
-    spine: (m.spine || "").startsWith("manual-") ? "" : (m.spine || ""),
-    owned: !!m.owned, has4K: (m.formats || []).includes("4K"), wishlist: !!m.wishlist,
-    availableIn4K: true, notes: m.notes || "", releaseDate: ""
-  })));
+  })).concat(COLL.manual.map(m => {
+    const f = m.formats || [];
+    const has4K = f.includes("4K");
+    const hasBD = f.includes("BD") || (!!m.owned && !has4K);   // owned with no 4K tag = Blu-ray
+    return {
+      ...m, id: m.uid, isManual: true, isBox: false,
+      spine: (m.spine || "").startsWith("manual-") ? "" : (m.spine || ""),
+      owned: !!m.owned || has4K, hasBD, has4K, wishlist: !!m.wishlist,
+      availableIn4K: true, notes: m.notes || "", releaseDate: ""
+    };
+  }));
 }
 
 /* ---------- editing ---------- */
 
 function opFor(row, field, v){
   if(row.isManual){
-    const patch = field === "owned" ? {owned: v} : field === "k4" ? {formats: v ? ["4K"] : []}
-                : field === "wish" ? {wishlist: v} : {notes: v};
-    return {t: "manualSet", uid: row.uid, patch};
+    if(field === "wish") return {t: "manualSet", uid: row.uid, patch: {wishlist: v}};
+    if(field === "note") return {t: "manualSet", uid: row.uid, patch: {notes: v}};
+    const f = new Set();
+    if(row.hasBD) f.add("BD");
+    if(row.has4K) f.add("4K");
+    if(field === "k4") v ? f.add("4K") : f.delete("4K");
+    else if(field === "bd") v ? f.add("BD") : f.delete("BD");
+    else if(field === "owned"){ if(!v) f.clear(); else if(!f.size) f.add("BD"); }
+    return {t: "manualSet", uid: row.uid, patch: {formats: [...f].sort(), owned: f.size > 0}};
   }
   return {t: field, id: row.id, v};
 }
@@ -144,7 +180,7 @@ function commitMessage(ops){
   const name = id => (CATALOG.find(c => c.id === id) || COLL.manual.find(m => m.uid === id) || {}).title || id;
   const bits = ops.slice(0, 3).map(op => {
     const t = op.id ? name(op.id) : (op.rec ? op.rec.title : "purchase");
-    return ({owned: op.v ? "own " : "unown ", k4: op.v ? "4K " : "un-4K ", wish: op.v ? "wishlist " : "unwishlist ", note: "note ", manualAdd: "add ", manualSet: "edit ", manualDel: "remove ", reset4k: "reset 4K tags"}[op.t] || "") + (op.t === "reset4k" ? "" : (op.t === "manualSet" ? name(op.uid) : t));
+    return ({owned: op.v ? "own " : "unown ", k4: op.v ? "4K " : "un-4K ", bd: op.v ? "Blu-ray " : "un-Blu-ray ", wish: op.v ? "wishlist " : "unwishlist ", note: "note ", manualAdd: "add ", manualSet: "edit ", manualDel: "remove ", reset4k: "reset 4K tags"}[op.t] || "") + (op.t === "reset4k" ? "" : (op.t === "manualSet" ? name(op.uid) : t));
   });
   return "Collection: " + bits.join("; ") + (ops.length > 3 ? ` (+${ops.length - 3} more)` : "");
 }
@@ -262,11 +298,13 @@ function renderStats(){
   const manualCount = ROWS.filter(r => r.isManual).length;
   const wishlistCount = ROWS.filter(r => r.wishlist).length;
   const k4Count = ROWS.filter(r => r.owned && r.has4K).length;
+  const bothCount = ROWS.filter(r => r.owned && r.has4K && r.hasBD).length;
   $("statsLine").innerHTML =
     `<span><b>${owned}</b> owned</span>` +
     `<span><b>${total - owned}</b> missing</span>` +
     `<span><b>${total}</b> total spine #s</span>` +
     (k4Count ? `<span>🟣 <b>${k4Count}</b> on 4K</span>` : "") +
+    (bothCount ? `<span>💿 <b>${bothCount}</b> on both 4K + Blu-ray</span>` : "") +
     (manualCount ? `<span><b>${manualCount}</b> manually added</span>` : "") +
     (wishlistCount ? `<span>⭐ <b>${wishlistCount}</b> on wishlist</span>` : "");
 }
@@ -275,6 +313,7 @@ function getFiltered(){
   const q = $("search").value.trim().toLowerCase();
   const ownedF = $("ownedFilter").value;
   const fmtF = $("formatFilter").value;
+  const typeF = $("typeFilter").value;
   const sortBy = $("sortBy").value;
 
   const rows = ROWS.filter(r => {
@@ -282,13 +321,18 @@ function getFiltered(){
       const hay = (r.spine + " " + r.title + " " + r.director + " " + (r.year || "")).toLowerCase();
       if(!hay.includes(q)) return false;
     }
+    if(typeF === "film" && r.isBox) return false;
+    if(typeF === "box" && !r.isBox) return false;
     if(ownedF === "owned" && !r.owned) return false;
     if(ownedF === "missing" && r.owned) return false;
     if(ownedF === "wishlist" && !r.wishlist) return false;
     if(fmtF !== "any"){
       if(!r.owned) return false;
-      if(fmtF === "none"){ if(r.has4K) return false; }
-      else if(!r.has4K) return false;
+      if(fmtF === "4K"){ if(!r.has4K) return false; }
+      else if(fmtF === "bd"){ if(!r.hasBD) return false; }
+      else if(fmtF === "both"){ if(!(r.has4K && r.hasBD)) return false; }
+      else if(fmtF === "none"){ if(r.has4K) return false; }                       // Blu-ray only
+      else if(fmtF === "upgrade"){ if(r.has4K || !r.availableIn4K) return false; } // Blu-ray only, but a 4K exists
     }
     return true;
   });
@@ -313,13 +357,14 @@ function getFiltered(){
   return rows;
 }
 
-function k4Badge(r){
+function fmtBadges(r){
   if(OWNER){
-    return r.availableIn4K
-      ? `<label class="k4-toggle ${r.has4K ? "checked" : ""}"><input type="checkbox" data-id="${esc(r.uid)}" ${r.has4K ? "checked" : ""}> 4K</label>`
-      : "";
+    const box = (fmt, label, on) => `<label class="k4-toggle ${fmt === "BD" ? "bd " : ""}${on ? "checked" : ""}"><input type="checkbox" data-id="${esc(r.uid)}" data-fmt="${fmt}" ${on ? "checked" : ""}> ${label}</label>`;
+    return (r.availableIn4K ? box("4K", "4K", r.has4K) : "") + box("BD", "BD", r.hasBD);
   }
-  return r.has4K ? `<span class="k4-toggle checked">4K</span>` : "";
+  // friends: Blu-ray is the default, so only show BD when the title is owned on both
+  return (r.has4K ? `<span class="k4-toggle checked">4K</span>` : "") +
+         (r.has4K && r.hasBD ? `<span class="k4-toggle bd checked">BD</span>` : "");
 }
 function starBadge(r){
   if(OWNER){
@@ -336,9 +381,10 @@ function renderShelf(){
         ${r.image ? `<img src="${esc(r.image)}" loading="lazy" decoding="async" referrerpolicy="no-referrer" alt="${esc(r.title)}" onerror="this.onerror=null;this.parentElement.insertAdjacentHTML('afterbegin','<div style=&quot;display:flex;align-items:center;justify-content:center;height:100%;padding:8px;text-align:center;font-size:11px;color:#888&quot;>no cover</div>');this.remove()">` : ""}
         <span class="spine-tag">#${esc(r.spine || "—")}</span>
         ${r.owned ? '<span class="owned-tag">✓</span>' : ""}
+        ${r.isBox ? '<span class="box-tag">📦 BOX SET</span>' : ""}
         ${starBadge(r)}
       </div>
-      <div class="fmt-row">${k4Badge(r)}${coming}</div>
+      <div class="fmt-row">${fmtBadges(r)}${coming}</div>
       <div class="title">${esc(r.title)}<br><span class="yr">${esc(r.year || "")}</span></div>
     </div>`;
   }).join("");
@@ -349,11 +395,11 @@ function renderTable(){
     <tr class="${r.owned ? "row-owned" : "row-missing"}" data-uid="${esc(r.uid)}" style="cursor:pointer">
       <td>${r.image ? `<img class="thumb-sm" src="${esc(r.image)}" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.display='none'">` : ""}</td>
       <td>${esc(r.spine || "—")}</td>
-      <td>${esc(r.title)}</td>
+      <td>${r.isBox ? '<span class="box-pill">📦 BOX</span>' : ""}${esc(r.title)}</td>
       <td>${esc(r.director || "")}</td>
       <td>${esc(r.year || "")}</td>
       <td>${(r.releaseDate && !r.owned) ? formatReleaseDate(r.releaseDate) : ""}</td>
-      <td>${k4Badge(r)}</td>
+      <td>${fmtBadges(r)}</td>
       <td>${r.owned ? "✅" : "—"}</td>
       <td>${starBadge(r)}</td>
     </tr>`).join("");
@@ -378,7 +424,7 @@ function onGridClick(e){
     // a click on the label text re-dispatches a click on the input; act only on the input itself
     if(OWNER && e.target.matches("input")){
       const row = ROWS.find(r => r.uid === e.target.dataset.id);
-      if(row) editMany([opFor(row, "k4", e.target.checked)]);
+      if(row) editMany([opFor(row, e.target.dataset.fmt === "BD" ? "bd" : "k4", e.target.checked)]);
     }
     return;
   }
@@ -391,6 +437,20 @@ function onGridClick(e){
 function showModal(html){ $("modalBody").innerHTML = html; $("overlay").classList.add("show"); }
 function closeOverlay(){ $("overlay").classList.remove("show"); }
 
+// "I own this" and the Blu-ray / 4K chips stay consistent: owned means at least one format.
+function wireFormatChips(ownedId, bdId, k4Id){
+  const owned = $(ownedId), bd = $(bdId), k4 = $(k4Id);
+  const set = (el, on, cls) => { el.classList.toggle("selected", on); el.classList.toggle(cls, on); };
+  const sync = () => { owned.checked = bd.classList.contains("selected") || k4.classList.contains("selected"); };
+  bd.addEventListener("click", () => { set(bd, !bd.classList.contains("selected"), "bd"); sync(); });
+  k4.addEventListener("click", () => { set(k4, !k4.classList.contains("selected"), "k4"); sync(); });
+  owned.addEventListener("change", () => {
+    if(!owned.checked){ set(bd, false, "bd"); set(k4, false, "k4"); }
+    else if(!bd.classList.contains("selected") && !k4.classList.contains("selected")) set(bd, true, "bd");  // default format
+  });
+  if(owned.checked && !bd.classList.contains("selected") && !k4.classList.contains("selected")) set(bd, true, "bd");
+}
+
 function openDetail(uid){
   const rec = ROWS.find(r => r.uid === uid);
   if(!rec) return;
@@ -399,6 +459,7 @@ function openDetail(uid){
       ${rec.image ? `<img src="${esc(rec.image)}" referrerpolicy="no-referrer" onerror="this.style.display='none'">` : ""}
       <div>
         <h2>${esc(rec.title)}</h2>
+        ${rec.isBox ? `<div class="sub"><span class="box-pill">📦 BOX SET</span></div>` : ""}
         <div class="sub">${[rec.director, rec.country, rec.year].filter(Boolean).map(esc).join(" · ")}${rec.spine ? " · Spine #" + esc(rec.spine) : ""}</div>
         ${rec.releaseDate && !rec.owned ? `<div class="sub">📅 Releases ${formatReleaseDate(rec.releaseDate)}</div>` : ""}
         ${rec.url ? `<a class="link" href="${esc(rec.url)}" target="_blank" rel="noopener">View on Criterion.com →</a>` : ""}
@@ -408,7 +469,8 @@ function openDetail(uid){
   if(!OWNER){
     showModal(header + `
       <div class="field"><label>Status</label>
-        <div>${rec.owned ? "✅ Owned" : "— Not owned"}${rec.wishlist ? " &nbsp; ⭐ On wishlist" : ""}${rec.has4K ? " &nbsp; 🟣 Has it on 4K" : ""}</div>
+        <div>${rec.owned ? "✅ Owned" : "— Not owned"}${rec.wishlist ? " &nbsp; ⭐ On wishlist" : ""}</div>
+        ${rec.owned ? `<div style="margin-top:6px">${[rec.has4K ? "🟣 4K" : "", rec.hasBD ? "💿 Blu-ray" : ""].filter(Boolean).join(" &nbsp; ")}</div>` : ""}
       </div>
       ${rec.notes ? `<div class="field"><label>Notes</label><div>${esc(rec.notes)}</div></div>` : ""}`);
     return;
@@ -420,21 +482,33 @@ function openDetail(uid){
     <div class="field"><label>Wishlist</label>
       <label><input type="checkbox" id="wishlistCheck" ${rec.wishlist ? "checked" : ""}> ⭐ Priority to buy next</label></div>
     <div class="field"><label>Format(s) I own</label>
-      <div class="chip-row"><span class="chip ${rec.has4K ? "selected k4" : ""}" id="chip4K">4K</span></div></div>
+      <div class="chip-row">
+        <span class="chip ${rec.hasBD ? "selected bd" : ""}" id="chipBD">💿 Blu-ray</span>
+        <span class="chip ${rec.has4K ? "selected k4" : ""}" id="chip4K">🟣 4K</span>
+      </div><div class="hint" style="margin-top:6px">Tick both if you own the title on Blu-ray and on 4K.</div></div>
     <div class="field"><label>Notes</label>
       <textarea id="notesArea" placeholder="e.g. OOP, bought at record store, waiting for restock...">${esc(rec.notes)}</textarea></div>
     <div class="modal-actions">
       <button id="deleteManual" style="display:${rec.isManual ? "inline-block" : "none"};color:#e05b5b;border-color:#e05b5b;">🗑 Remove entry</button>
       <button class="primary" id="saveDetail">Save changes</button>
     </div>`);
-  $("chip4K").addEventListener("click", e => { e.currentTarget.classList.toggle("selected"); e.currentTarget.classList.toggle("k4"); });
+  wireFormatChips("ownedCheck", "chipBD", "chip4K");
   $("saveDetail").addEventListener("click", () => {
     const next = {
-      owned: $("ownedCheck").checked, wish: $("wishlistCheck").checked,
-      k4: $("chip4K").classList.contains("selected"), note: $("notesArea").value.trim()
+      bd: $("chipBD").classList.contains("selected"), k4: $("chip4K").classList.contains("selected"),
+      wish: $("wishlistCheck").checked, note: $("notesArea").value.trim()
     };
-    const cur = {owned: rec.owned, wish: rec.wishlist, k4: rec.has4K, note: (rec.notes || "").trim()};
-    editMany(["owned", "wish", "k4", "note"].filter(f => next[f] !== cur[f]).map(f => opFor(rec, f, next[f])));
+    const cur = {bd: rec.hasBD, k4: rec.has4K, wish: rec.wishlist, note: (rec.notes || "").trim()};
+    const ops = [];
+    if(rec.isManual){
+      const f = [next.bd ? "BD" : "", next.k4 ? "4K" : ""].filter(Boolean);
+      if(next.bd !== cur.bd || next.k4 !== cur.k4) ops.push({t: "manualSet", uid: rec.uid, patch: {formats: f.sort(), owned: f.length > 0}});
+      if(next.wish !== cur.wish) ops.push(opFor(rec, "wish", next.wish));
+      if(next.note !== cur.note) ops.push(opFor(rec, "note", next.note));
+    } else {
+      ["bd", "k4", "wish", "note"].forEach(f => { if(next[f] !== cur[f]) ops.push(opFor(rec, f, next[f])); });
+    }
+    editMany(ops);
     closeOverlay();
   });
   $("deleteManual").addEventListener("click", () => {
@@ -462,22 +536,25 @@ function openAddManualForm(){
       <label style="margin-top:10px;display:block;"><input type="checkbox" id="m_owned" checked> I own this</label>
       <label style="margin-top:6px;display:block;"><input type="checkbox" id="m_wishlist"> ⭐ Add to wishlist</label>
       <label style="margin-top:10px;display:block;">Format(s) owned</label>
-      <div class="chip-row"><span class="chip" id="m_chip4K">4K</span></div>
+      <div class="chip-row">
+        <span class="chip" id="m_chipBD">💿 Blu-ray</span>
+        <span class="chip" id="m_chip4K">🟣 4K</span>
+      </div>
       <label style="margin-top:10px;display:block;">Notes</label>
       <textarea id="m_notes" placeholder="optional notes"></textarea>
     </div>
     <div class="modal-actions"><span></span><button class="primary" id="saveManualBtn">Add</button></div>`);
-  $("m_chip4K").addEventListener("click", e => { e.currentTarget.classList.toggle("selected"); e.currentTarget.classList.toggle("k4"); });
+  wireFormatChips("m_owned", "m_chipBD", "m_chip4K");
   $("saveManualBtn").addEventListener("click", () => {
     const title = $("m_title").value.trim();
     if(!title){ alert("Title is required"); return; }
+    const formats = [$("m_chipBD").classList.contains("selected") ? "BD" : "", $("m_chip4K").classList.contains("selected") ? "4K" : ""].filter(Boolean);
     const rec = {
       uid: "manual-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8),
       spine: $("m_spine").value.trim(), title,
       director: $("m_director").value.trim(), country: $("m_country").value.trim(), year: $("m_year").value.trim(),
       url: $("m_url").value.trim(), image: $("m_image").value.trim(),
-      formats: $("m_chip4K").classList.contains("selected") ? ["4K"] : [],
-      owned: $("m_owned").checked, wishlist: $("m_wishlist").checked, notes: $("m_notes").value.trim()
+      formats, owned: formats.length > 0, wishlist: $("m_wishlist").checked, notes: $("m_notes").value.trim()
     };
     editMany([{t: "manualAdd", rec}]);
     closeOverlay();
@@ -572,7 +649,7 @@ $("exportData").addEventListener("click", () => {
 });
 
 ["search"].forEach(id => $(id).addEventListener("input", render));
-["ownedFilter", "formatFilter", "sortBy"].forEach(id => $(id).addEventListener("change", render));
+["ownedFilter", "typeFilter", "formatFilter", "sortBy"].forEach(id => $(id).addEventListener("change", render));
 $("sortDir").addEventListener("click", () => { sortDirDesc = !sortDirDesc; updateSortDirLabel(); render(); });
 function updateSortDirLabel(){ $("sortDir").textContent = sortDirDesc ? "⬇️ Newest → Oldest" : "⬆️ Oldest → Newest"; }
 
