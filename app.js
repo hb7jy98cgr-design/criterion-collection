@@ -107,8 +107,12 @@ function guessRepo(){
 
 function rebuild(){
   const owned = new Set(COLL.owned), bd = new Set(COLL.ownedBD), k4 = new Set(COLL.owned4K), wish = new Set(COLL.wishlist);
+  const catById = {};
+  CATALOG.forEach(c => { catById[c.id] = c; });
   ROWS = CATALOG.map(c => ({
     ...c, uid: c.id, isManual: false, isBox: c.id.startsWith("boxsets/"),
+    box: c.box || "", boxTitle: c.box && catById[c.box] ? catById[c.box].title : "",
+    boxSpine: c.box && catById[c.box] ? catById[c.box].spine : "",
     owned: owned.has(c.id), hasBD: bd.has(c.id), has4K: k4.has(c.id), wishlist: wish.has(c.id),
     availableIn4K: !!c.available4K || k4.has(c.id),
     notes: COLL.notes[c.id] || ""
@@ -117,7 +121,7 @@ function rebuild(){
     const has4K = f.includes("4K");
     const hasBD = f.includes("BD") || (!!m.owned && !has4K);   // owned with no 4K tag = Blu-ray
     return {
-      ...m, id: m.uid, isManual: true, isBox: false,
+      ...m, id: m.uid, isManual: true, isBox: false, box: "", boxTitle: "", boxSpine: "",
       spine: (m.spine || "").startsWith("manual-") ? "" : (m.spine || ""),
       owned: !!m.owned || has4K, hasBD, has4K, wishlist: !!m.wishlist,
       availableIn4K: true, notes: m.notes || "", releaseDate: ""
@@ -318,7 +322,7 @@ function getFiltered(){
 
   const rows = ROWS.filter(r => {
     if(q){
-      const hay = (r.spine + " " + r.title + " " + r.director + " " + (r.year || "")).toLowerCase();
+      const hay = (r.spine + " " + r.title + " " + r.director + " " + (r.year || "") + " " + r.boxTitle).toLowerCase();
       if(!hay.includes(q)) return false;
     }
     if(typeF === "film" && r.isBox) return false;
@@ -340,7 +344,8 @@ function getFiltered(){
   rows.sort((a, b) => {
     let cmp;
     if(sortBy === "spine"){
-      cmp = (parseInt(a.spine) || 99999) - (parseInt(b.spine) || 99999);
+      const eff = r => parseInt(r.spine) || parseInt(r.boxSpine) || 99999;   // box contents sort right after their box
+      cmp = eff(a) - eff(b);
     } else if(sortBy === "year"){
       cmp = (parseInt(a.year) || 0) - (parseInt(b.year) || 0);
     } else if(sortBy === "releaseDate"){
@@ -373,19 +378,20 @@ function starBadge(r){
   return r.wishlist ? `<span class="star-toggle starred" title="On wishlist">⭐</span>` : "";
 }
 
+const shortBox = t => t.split(":")[0];
 function renderShelf(){
   $("shelf").innerHTML = getFiltered().map(r => {
     const coming = (r.releaseDate && !r.owned) ? `<span class="coming-tag">📅 ${formatReleaseDate(r.releaseDate)}</span>` : "";
     return `<div class="card ${r.owned ? "" : "missing"}" data-uid="${esc(r.uid)}">
       <div class="cover-wrap">
         ${r.image ? `<img src="${esc(r.image)}" loading="lazy" decoding="async" referrerpolicy="no-referrer" alt="${esc(r.title)}" onerror="this.onerror=null;this.parentElement.insertAdjacentHTML('afterbegin','<div style=&quot;display:flex;align-items:center;justify-content:center;height:100%;padding:8px;text-align:center;font-size:11px;color:#888&quot;>no cover</div>');this.remove()">` : ""}
-        <span class="spine-tag">#${esc(r.spine || "—")}</span>
+        <span class="spine-tag">${r.spine ? "#" + esc(r.spine) : r.boxSpine ? "↳ #" + esc(r.boxSpine) : "#—"}</span>
         ${r.owned ? '<span class="owned-tag">✓</span>' : ""}
         ${r.isBox ? '<span class="box-tag">📦 BOX SET</span>' : ""}
         ${starBadge(r)}
       </div>
       <div class="fmt-row">${fmtBadges(r)}${coming}</div>
-      <div class="title">${esc(r.title)}<br><span class="yr">${esc(r.year || "")}</span></div>
+      <div class="title">${esc(r.title)}<br><span class="yr">${esc(r.year || "")}</span>${r.boxTitle ? `<div class="box-of">📦 ${esc(shortBox(r.boxTitle))}</div>` : ""}</div>
     </div>`;
   }).join("");
 }
@@ -395,7 +401,7 @@ function renderTable(){
     <tr class="${r.owned ? "row-owned" : "row-missing"}" data-uid="${esc(r.uid)}" style="cursor:pointer">
       <td>${r.image ? `<img class="thumb-sm" src="${esc(r.image)}" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.display='none'">` : ""}</td>
       <td>${esc(r.spine || "—")}</td>
-      <td>${r.isBox ? '<span class="box-pill">📦 BOX</span>' : ""}${esc(r.title)}</td>
+      <td>${r.isBox ? '<span class="box-pill">📦 BOX</span>' : ""}${esc(r.title)}${r.boxTitle ? `<div class="box-of">📦 ${esc(shortBox(r.boxTitle))}</div>` : ""}</td>
       <td>${esc(r.director || "")}</td>
       <td>${esc(r.year || "")}</td>
       <td>${(r.releaseDate && !r.owned) ? formatReleaseDate(r.releaseDate) : ""}</td>
@@ -434,7 +440,11 @@ function onGridClick(e){
 
 /* ---------- modals ---------- */
 
-function showModal(html){ $("modalBody").innerHTML = html; $("overlay").classList.add("show"); }
+function showModal(html){
+  $("modalBody").innerHTML = html;
+  $("modalBody").querySelectorAll("[data-open]").forEach(el => el.addEventListener("click", e => { e.preventDefault(); openDetail(el.dataset.open); }));
+  $("overlay").classList.add("show");
+}
 function closeOverlay(){ $("overlay").classList.remove("show"); }
 
 // "I own this" and the Blu-ray / 4K chips stay consistent: owned means at least one format.
@@ -454,17 +464,23 @@ function wireFormatChips(ownedId, bdId, k4Id){
 function openDetail(uid){
   const rec = ROWS.find(r => r.uid === uid);
   if(!rec) return;
+  const kids = rec.isBox ? ROWS.filter(r => r.box === rec.id) : [];
+  const contents = kids.length ? `
+    <div class="field"><label>In this box set (${kids.filter(k => k.owned).length} of ${kids.length} owned)</label>
+      <div class="contains-list">${kids.map(k => `<a href="#" class="contains-item ${k.owned ? "own" : ""}" data-open="${esc(k.uid)}">${k.owned ? "✓" : "○"} ${esc(k.title)} <span class="yr">${esc(k.year || "")}</span></a>`).join("")}</div>
+    </div>` : "";
   const header = `
     <div class="modal-top">
       ${rec.image ? `<img src="${esc(rec.image)}" referrerpolicy="no-referrer" onerror="this.style.display='none'">` : ""}
       <div>
         <h2>${esc(rec.title)}</h2>
         ${rec.isBox ? `<div class="sub"><span class="box-pill">📦 BOX SET</span></div>` : ""}
+        ${rec.boxTitle ? `<div class="sub">📦 Part of <a href="#" class="link" data-open="${esc(rec.box)}">${esc(rec.boxTitle)}</a></div>` : ""}
         <div class="sub">${[rec.director, rec.country, rec.year].filter(Boolean).map(esc).join(" · ")}${rec.spine ? " · Spine #" + esc(rec.spine) : ""}</div>
         ${rec.releaseDate && !rec.owned ? `<div class="sub">📅 Releases ${formatReleaseDate(rec.releaseDate)}</div>` : ""}
         ${rec.url ? `<a class="link" href="${esc(rec.url)}" target="_blank" rel="noopener">View on Criterion.com →</a>` : ""}
       </div>
-    </div>`;
+    </div>${contents}`;
 
   if(!OWNER){
     showModal(header + `
