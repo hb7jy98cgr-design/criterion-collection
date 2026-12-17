@@ -75,6 +75,7 @@
 "boxsets/861",
 "boxsets/8684",
 "boxsets/8869",
+"boxsets/8999",
 "boxsets/9000",
 "boxsets/916",
 "boxsets/934",
@@ -1185,6 +1186,7 @@
 "boxsets/8309",
 "boxsets/8451",
 "boxsets/861",
+"boxsets/8999",
 "boxsets/916",
 "boxsets/934",
 "boxsets/947",
@@ -2079,6 +2081,7 @@
 "boxsets/844",
 "boxsets/8684",
 "boxsets/8869",
+"boxsets/8999",
 "boxsets/9000",
 "films/1201",
 "films/150",
@@ -2259,7 +2262,6 @@
 "films/877"
 ],
 "wishlist": [
-"boxsets/8999",
 "films/227",
 "films/27745",
 "films/27848",
